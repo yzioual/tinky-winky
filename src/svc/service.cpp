@@ -3,8 +3,16 @@
 #include <cstring>
 #include <windows.h>
 #include <libloaderapi.h>
+#include <strsafe.h>
 
 #define SVC_NAME L"tinky"
+#define WINKY_EXE  L"winky.exe"
+
+static SERVICE_STATUS        g_status;
+static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
+static HANDLE                g_stopEvent    = NULL;
+static PROCESS_INFORMATION   g_winky;
+static BOOL                  g_winkyRunning = FALSE;
 
 class Service
 {
@@ -171,4 +179,118 @@ class Service
             CloseServiceHandle(scm);
             return rc;
         }
+
+        static BOOL GetExeDir(LPWSTR buf, DWORD cch)
+        {
+            DWORD n = GetModuleFileNameW(NULL, buf, cch);
+            if (n == 0 || n == cch) return FALSE;
+            for (DWORD i = n; i > 0; --i) {
+                if (buf[i - 1] == L'\\') { buf[i - 1] = L'\0'; return TRUE; }
+            }
+            return FALSE;
+        }
+        
+        static void ReportStatus(DWORD state, DWORD exitCode, DWORD waitHint)
+        {
+            static DWORD checkPoint = 1;
+
+            g_status.dwCurrentState     = state;
+            g_status.dwWin32ExitCode    = exitCode;
+            g_status.dwWaitHint         = waitHint;
+            g_status.dwControlsAccepted = (state == SERVICE_START_PENDING) ? 0 : SERVICE_ACCEPT_STOP;
+
+            if (state == SERVICE_RUNNING || state == SERVICE_STOPPED)
+                g_status.dwCheckPoint = 0;
+            else
+                g_status.dwCheckPoint = checkPoint++;
+
+            SetServiceStatus(g_statusHandle, &g_status);
+        }
+
+        static void LaunchWinky(void)
+        {   
+            WCHAR dir[MAX_PATH];
+            WCHAR cmd[MAX_PATH];
+            if (!GetExeDir(dir, MAX_PATH)) return;
+            if (FAILED(StringCchPrintfW(cmd, MAX_PATH, L"\"%s\\%s\"", dir, WINKY_EXE))) return;
+
+            STARTUPINFOW si;
+            ZeroMemory(&si, sizeof(si));
+            si.cb = sizeof(si);
+            ZeroMemory(&g_winky, sizeof(g_winky));
+
+            // Plain CreateProcess. (tinky-winky would impersonate a SYSTEM
+            // token and use CreateProcessAsUser here — intentionally omitted.)
+            if (CreateProcessW(
+                    NULL,
+                    cmd,
+                    NULL,
+                    NULL,
+                    FALSE,
+                    CREATE_NO_WINDOW,
+                    NULL,
+                    dir,
+                    &si,
+                    &g_winky))
+            {
+                g_winkyRunning = TRUE;
+            }
+        }
+
+        static DWORD WINAPI SvcCtrlHandler(DWORD ctrl, DWORD evType, LPVOID evData, LPVOID ctx)
+        {
+            UNREFERENCED_PARAMETER(evType);
+            UNREFERENCED_PARAMETER(evData);
+            UNREFERENCED_PARAMETER(ctx);
+
+            switch (ctrl) {
+            case SERVICE_CONTROL_STOP:
+                ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
+                SetEvent(g_stopEvent);
+                return NO_ERROR;
+            case SERVICE_CONTROL_INTERROGATE:
+                return NO_ERROR;
+            default:
+                return ERROR_CALL_NOT_IMPLEMENTED;
+            }
+        }
+
+        static void KillWinky(void)
+        {
+            if (!g_winkyRunning) return;
+            TerminateProcess(g_winky.hProcess, 0);
+            WaitForSingleObject(g_winky.hProcess, 3000);
+            CloseHandle(g_winky.hProcess);
+            CloseHandle(g_winky.hThread);
+            g_winkyRunning = FALSE;
+        }
+
+        static VOID WINAPI SvcMain(DWORD argc, LPWSTR* argv)
+        {
+            UNREFERENCED_PARAMETER(argc);
+            UNREFERENCED_PARAMETER(argv);
+
+            g_statusHandle = RegisterServiceCtrlHandlerExW(SVC_NAME, SvcCtrlHandler, NULL);
+            if (!g_statusHandle)
+                return;
+
+            ZeroMemory(&g_status, sizeof(g_status));
+            g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+
+            ReportStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
+
+            g_stopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            if (!g_stopEvent) {
+                ReportStatus(SERVICE_STOPPED, GetLastError(), 0);
+                return;
+            }
+
+            LaunchWinky();
+            ReportStatus(SERVICE_RUNNING, NO_ERROR, 0);
+            WaitForSingleObject(g_stopEvent, INFINITE);
+            KillWinky();
+            CloseHandle(g_stopEvent);
+            ReportStatus(SERVICE_STOPPED, NO_ERROR, 0);
+        }
+    
 };

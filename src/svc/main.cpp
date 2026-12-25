@@ -1,6 +1,7 @@
 #include <cstdlib>
-#include <string>
 #include "Service.cpp"
+
+
 
 int main(int ac, char **av) {
     if (ac == 2) {
@@ -10,6 +11,10 @@ int main(int ac, char **av) {
     }
 
     // No verbs provided, so run as a service.
+     SERVICE_TABLE_ENTRYW table[] = {
+        { (LPWSTR) SVC_NAME, (LPSERVICE_MAIN_FUNCTIONW) Service::SvcMain },
+        { NULL, NULL }
+    };
 
     return Service::printUsage(av[0]);
 }
