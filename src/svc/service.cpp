@@ -5,8 +5,10 @@
 #include <libloaderapi.h>
 #include <strsafe.h>
 
+#pragma comment(lib, "advapi32.lib")
+
 #define SVC_NAME L"tinky"
-#define WINKY_EXE  L"winky.exe"
+#define WINKY_EXE  L"winkey.exe"
 
 static SERVICE_STATUS        g_status;
 static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
@@ -70,7 +72,7 @@ class Service
             return 0;
         }
 
-        static int runAsService(const char **av) {
+        static int runAsService(char **av) {
             if (std::strcmp(av[1], "install") == 0)
                 return Install();
             if (std::strcmp(av[1], "start") == 0)
