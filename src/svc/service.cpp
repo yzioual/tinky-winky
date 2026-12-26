@@ -1,11 +1,24 @@
 #include <cstdlib>
 #include <iostream>
-#include <cstring>
 #include <windows.h>
 #include <libloaderapi.h>
 #include <strsafe.h>
+#include <winbase.h>
+#include <TlHelp32.h>
+#include <processthreadsapi.h>
+#include <wtsapi32.h>
+#include <security.h>
+#include <windows.h>
+#include <strsafe.h>
+#include <wtsapi32.h>
+#include <security.h>
+#include <TlHelp32.h>
+
+#include <cstdlib>
+#include <iostream>
 
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "wtsapi32.lib")
 
 #define SVC_NAME L"tinky"
 #define WINKY_EXE  L"winkey.exe"
@@ -13,7 +26,8 @@
 static SERVICE_STATUS        g_status;
 static SERVICE_STATUS_HANDLE g_statusHandle = NULL;
 static HANDLE                g_stopEvent    = NULL;
-static PROCESS_INFORMATION   g_winky;
+static PROCESS_INFORMATION   g_winky = {};
+static STARTUPINFOW          g_StartupInfo = {};
 static BOOL                  g_winkyRunning = FALSE;
 
 class Service
@@ -59,35 +73,35 @@ class Service
             if (!svc) {
                  DWORD e = GetLastError();
                 if (e == ERROR_SERVICE_EXISTS)
-                    fwprintf(stderr, L"Service {%s} already exists.\n", SVC_NAME);
+                    fwprintf(stderr, L"Service {%ls} already exists.\n", SVC_NAME);
                 else
                     fwprintf(stderr, L"CreateService failed (%lu)\n", e);
                 CloseServiceHandle(scm);
                 return 1;
             }
 
-            wprintf(L"Service {%s} installed successfully.\n", SVC_NAME);
+            wprintf(L"Service {%ls} installed successfully.\n", SVC_NAME);
             CloseServiceHandle(svc);
             CloseServiceHandle(scm);
             return 0;
         }
 
-        static int runAsService(char **av) {
-            if (std::strcmp(av[1], "install") == 0)
+        static int runAsService(wchar_t **av) {
+            if (std::wcscmp(av[1], L"install") == 0)
                 return Install();
-            if (std::strcmp(av[1], "start") == 0)
+            if (std::wcscmp(av[1], L"start") == 0)
                 return WithService(
                     SERVICE_START,
                     L"Started",
                     DoStart
                 );
-            if (std::strcmp(av[1], "stop") == 0)
+            if (std::wcscmp(av[1], L"stop") == 0)
                 return WithService(
                     SERVICE_STOP,
                     L"Stopped",
                     DoStop
                 );
-            if (std::strcmp(av[1], "delete") == 0)
+            if (std::wcscmp(av[1], L"delete") == 0)
                 return WithService(
                     DELETE,
                     L"Deleted",
@@ -96,9 +110,11 @@ class Service
             return printUsage(av[0]);
         }
 
-        static int printUsage(const char *program)
+        static int printUsage(const wchar_t *program)
         {
-            std::cerr << "Usage: " << program << " <install | start | stop | delete>\n";
+            std::wcerr << L"Usage: " << program
+                    << L" <install | start | stop | delete>\n";
+
             return EXIT_FAILURE;
         }
 
@@ -170,7 +186,7 @@ class Service
             int rc = 0;
             if (action(svc))
                 wprintf(
-                    L"Service {%s} %s successfully.\n", 
+                    L"Service {%ls} %ls successfully.\n", 
                     SVC_NAME, 
                     ok
                 );
@@ -209,34 +225,109 @@ class Service
             SetServiceStatus(g_statusHandle, &g_status);
         }
 
+        static BOOL EnableTcbPrivilege()
+        {
+            HANDLE hTok = NULL;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &hTok))
+                return FALSE;
+
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            if (!LookupPrivilegeValueW(NULL, SE_TCB_NAME, &tp.Privileges[0].Luid)) {
+                CloseHandle(hTok);
+                return FALSE;
+            }
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+            BOOL ok = AdjustTokenPrivileges(hTok, FALSE, &tp, sizeof(tp), NULL, NULL);
+            BOOL result = ok && (GetLastError() == ERROR_SUCCESS);
+            CloseHandle(hTok);
+            return result;
+        }
+
+        static BOOL GetUserToken(HANDLE* outToken)
+        {
+            PWTS_SESSION_INFOW sessions = NULL;
+            DWORD count = 0;
+            if (!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &sessions, &count))
+                return FALSE;
+
+            for (DWORD i = 0; i < count; i++) {
+                if (sessions[i].State == WTSActive || sessions[i].State == WTSConnectQuery) {
+                    HANDLE hTok = NULL;
+                    if (WTSQueryUserToken(sessions[i].SessionId, &hTok)) {
+                        *outToken = hTok;
+                        WTSFreeMemory(sessions);
+                        return TRUE;
+                    }
+                }
+            }
+
+            WTSFreeMemory(sessions);
+            return FALSE;
+        }
+        
         static void LaunchWinky(void)
         {   
+            DebugLog(L"LaunchWinky entered");
+
             WCHAR dir[MAX_PATH];
             WCHAR cmd[MAX_PATH];
-            if (!GetExeDir(dir, MAX_PATH)) return;
-            if (FAILED(StringCchPrintfW(cmd, MAX_PATH, L"\"%s\\%s\"", dir, WINKY_EXE))) return;
+            if (!GetExeDir(dir, MAX_PATH)) {
+                DebugLog(L"GetExeDir failed");
+                return;
+            }
+            DebugLog(dir);
 
-            STARTUPINFOW si;
-            ZeroMemory(&si, sizeof(si));
-            si.cb = sizeof(si);
+            if (FAILED(StringCchPrintfW(cmd, MAX_PATH, L"%s\\%s", dir, WINKY_EXE))) {
+                DebugLog(L"StringCchPrintfW failed");
+                return;
+            }
+            DebugLog(cmd);
+
+            if (!EnableTcbPrivilege()) {
+                DebugLog(L"EnableTcbPrivilege failed");
+                return;
+            }
+            DebugLog(L"EnableTcbPrivilege OK");
+
+            HANDLE hUserToken = NULL;
+            if (!GetUserToken(&hUserToken)) {
+                DebugLog(L"GetUserToken failed");
+                return;
+            }
+            DebugLog(L"GetUserToken OK");
+
+            ZeroMemory(&g_StartupInfo, sizeof(g_StartupInfo));
+            g_StartupInfo.cb = sizeof(STARTUPINFOW);
             ZeroMemory(&g_winky, sizeof(g_winky));
 
-            // Plain CreateProcess. (tinky-winky would impersonate a SYSTEM
-            // token and use CreateProcessAsUser here — intentionally omitted.)
-            if (CreateProcessW(
-                    NULL,
-                    cmd,
-                    NULL,
-                    NULL,
-                    FALSE,
-                    CREATE_NO_WINDOW,
-                    NULL,
-                    dir,
-                    &si,
-                    &g_winky))
-            {
-                g_winkyRunning = TRUE;
+            BOOL created = CreateProcessAsUserW(
+                hUserToken,
+                NULL, 
+                cmd, 
+                NULL, 
+                NULL, 
+                FALSE, 
+                CREATE_NO_WINDOW, 
+                NULL, 
+                dir, 
+                &g_StartupInfo, 
+                &g_winky
+            );
+
+            if (!created) {
+                DWORD err = GetLastError();
+                wchar_t buf[128];
+                swprintf_s(buf, L"CreateProcessAsUserW failed: %lu", err);
+                DebugLog(buf);
+                CloseHandle(hUserToken);
+                return;
             }
+
+            DebugLog(L"CreateProcessAsUserW OK");
+            g_winkyRunning = TRUE;
+            CloseHandle(hUserToken);
         }
 
         static DWORD WINAPI SvcCtrlHandler(DWORD ctrl, DWORD evType, LPVOID evData, LPVOID ctx)
@@ -248,7 +339,7 @@ class Service
             switch (ctrl) {
             case SERVICE_CONTROL_STOP:
                 ReportStatus(SERVICE_STOP_PENDING, NO_ERROR, 3000);
-                SetEvent(g_stopEvent);
+                if (g_stopEvent) SetEvent(g_stopEvent);
                 return NO_ERROR;
             case SERVICE_CONTROL_INTERROGATE:
                 return NO_ERROR;
@@ -260,10 +351,16 @@ class Service
         static void KillWinky(void)
         {
             if (!g_winkyRunning) return;
-            TerminateProcess(g_winky.hProcess, 0);
-            WaitForSingleObject(g_winky.hProcess, 3000);
-            CloseHandle(g_winky.hProcess);
-            CloseHandle(g_winky.hThread);
+            if (g_winky.hProcess) {
+                TerminateProcess(g_winky.hProcess, 0);
+                WaitForSingleObject(g_winky.hProcess, 3000);
+                CloseHandle(g_winky.hProcess);
+                g_winky.hProcess = NULL;
+            }
+            if (g_winky.hThread) {
+                CloseHandle(g_winky.hThread);
+                g_winky.hThread = NULL;
+            }
             g_winkyRunning = FALSE;
         }
 
@@ -293,6 +390,24 @@ class Service
             KillWinky();
             CloseHandle(g_stopEvent);
             ReportStatus(SERVICE_STOPPED, NO_ERROR, 0);
+        }
+
+        static void DebugLog(const wchar_t* msg)
+        {
+            HANDLE hFile = CreateFileW(L"C:\\Users\\user\\Desktop\\tink\\tinky-winky\\debug.log",
+                                        GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                SetFilePointer(hFile, 0, NULL, FILE_END);
+                DWORD written;
+                wchar_t line[512];
+                SYSTEMTIME st;
+                GetSystemTime(&st);
+                swprintf_s(line, L"%02d:%02d:%02d.%03d: %s\n",
+                        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+                WriteFile(hFile, line, (DWORD)(wcslen(line) * 2), &written, NULL);
+                CloseHandle(hFile);
+            }
         }
     
 };

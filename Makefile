@@ -11,14 +11,13 @@ SHOW_CONSOLE = false
 all: $(SVC_NAME) $(WINKEY_NAME)
 
 %.obj: %.cpp
-	cl /c /nologo /EHsc /Wall /WX /external:anglebrackets /external:W0 /wd4710 /Wv:18 /Fo$@ /Tp$< /D"SHOW_CONSOLE=$(SHOW_CONSOLE)"
-	
+	cl /c /nologo /EHsc /Wall /WX /external:anglebrackets /external:W0 /wd4710 /Wv:18 /DSECURITY_WIN32 /Fo$@ /Tp$< /D"SHOW_CONSOLE=$(SHOW_CONSOLE)" /DUNICODE /D_UNICODE
 
 $(SVC_NAME): $(SVC_OBJECTS)
 	link /nologo /out:$(SVC_NAME) $(SVC_OBJECTS)
 
 $(WINKEY_NAME): $(WINKEY_OBJECTS)
-	link /nologo /out:$(WINKEY_NAME) $(WINKEY_OBJECTS)
+	link /nologo /out:$(WINKEY_NAME) user32.lib $(WINKEY_OBJECTS)
 
 install:
 	$(SVC_NAME) install
